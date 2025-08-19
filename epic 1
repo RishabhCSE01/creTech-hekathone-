@@ -1,0 +1,90 @@
+from fastapi import FastAPI
+from pydantic import BaseModel
+from typing import Dict, List
+from datetime import datetime
+import asyncio
+
+from app.config import settings
+from app.storage import init_db, Session, Issuer, Event, Score
+from app.collectors.synthetic import fetch_price_features, fetch_macro, fetch_events
+from app.scoring import baseline_score, aggregate_events
+
+app = FastAPI(title="Explainable Credit Intelligence API (MVP)")
+
+class ScoreOut(BaseModel):
+    ts: str
+    ticker: str
+    score: float
+    grade: str
+    confidence: float
+    components: Dict
+
+@app.on_event("startup")
+async def on_start():
+    await init_db()
+    async with Session() as s:
+        # Insert issuers if missing
+        for t in settings.issuers:
+            res = await s.execute(Issuer.__table__.select().where(Issuer.ticker==t))
+            if not res.first():
+                s.add(Issuer(ticker=t, name=t, sector=""))
+        await s.commit()
+    asyncio.create_task(loop_scores())
+
+async def loop_scores():
+    while True:
+        await compute_scores_once()
+        await asyncio.sleep(settings.refresh_seconds)
+
+async def compute_scores_once():
+    async with Session() as s:
+        issuers = (await s.execute(Issuer.__table__.select())).fetchall()
+        macro = fetch_macro()
+        for row in issuers:
+            issuer = row[0] if isinstance(row, tuple) else row
+            feats = {**fetch_price_features(issuer.ticker), **macro}
+            evts = fetch_events(issuer.ticker)
+            for e in evts:
+                s.add(Event(
+                    issuer_id=issuer.id, source=e["source"], headline=e["headline"],
+                    url=e["url"], event_type=e["event_type"], sentiment=e["sentiment"],
+                    severity=e["severity"]
+                ))
+            evt_agg = aggregate_events(evts)
+            score, expl = baseline_score(feats, evt_agg)
+            s.add(Score(
+                issuer_id=issuer.id, score=score, grade=expl["grade"],
+                confidence=0.7, components=expl
+            ))
+        await s.commit()
+
+@app.get("/scores", response_model=List[ScoreOut])
+async def get_scores():
+    async with Session() as s:
+        q = await s.execute(
+            """SELECT s.ts, i.ticker, s.score, s.grade, s.confidence, s.components
+               FROM score s JOIN issuer i ON s.issuer_id=i.id
+               WHERE s.id IN (SELECT MAX(id) FROM score GROUP BY issuer_id)"""
+        )
+        out = []
+        for ts, ticker, score, grade, conf, comps in q.fetchall():
+            ts_s = ts.isoformat() if hasattr(ts, "isoformat") else str(ts)
+            out.append(ScoreOut(ts=ts_s, ticker=ticker, score=score, grade=grade,
+                                confidence=conf, components=comps))
+        return out
+
+@app.get("/events/{ticker}")
+async def get_events_api(ticker: str):
+    async with Session() as s:
+        q = await s.execute(
+            """SELECT e.ts, e.source, e.headline, e.url, e.event_type, e.sentiment, e.severity
+               FROM event e JOIN issuer i ON e.issuer_id=i.id
+               WHERE i.ticker=:t ORDER BY e.ts DESC LIMIT 50""",
+            {"t": ticker}
+        )
+        rows = q.fetchall()
+        return [{
+            "ts": (r[0].isoformat() if hasattr(r[0], "isoformat") else str(r[0])),
+            "source": r[1], "headline": r[2], "url": r[3],
+            "event_type": r[4], "sentiment": r[5], "severity": r[6]
+        } for r in rows]
